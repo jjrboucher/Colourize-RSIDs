@@ -9,6 +9,7 @@ import shutil
 import logging
 import atexit
 import hashlib
+import colorsys
 import platform
 import socket
 import getpass
@@ -21,7 +22,7 @@ except ImportError:
     win32com = None
 
 APP_NAME = 'Word rsidR Colorizer'
-APP_VERSION = '1.4'
+APP_VERSION = '1.5'
 
 # ---------------------------------------------------------------------------
 # Logger
@@ -193,6 +194,37 @@ def _hex_to_rgb_triple(hex_color):
     except Exception:
         return '(?, ?, ?)'
 
+def _relative_luminance(r, g, b):
+    """WCAG relative luminance for 0–1 RGB components."""
+    def lin(c):
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+
+AUTO_COLOUR_METHOD = ('hue from MD5(rsid); lightness reduced until contrast '
+                      'with white is at least 4.5:1')
+
+def _auto_colour_for_rsid(rsid):
+    """Return a deterministic '#RRGGBB' colour for *rsid*.
+
+    The same rsid always gets the same colour, in every document and every
+    session, so an editing session can be recognised across files. The hue
+    comes from an MD5 hash of the rsid (so similar rsids do not get similar
+    colours); saturation is kept high so the text is clearly coloured, and
+    lightness is lowered until the colour has at least 4.5:1 contrast against
+    a white page (the WCAG level for body text).
+    """
+    digest = hashlib.md5(rsid.strip().upper().encode('ascii', 'ignore')).digest()
+    hue = int.from_bytes(digest[0:2], 'big') / 65536.0
+    sat = 0.70 + (digest[2] / 255.0) * 0.25          # 0.70 – 0.95
+    light = 0.30 + (digest[3] / 255.0) * 0.15        # 0.30 – 0.45
+    while True:
+        rgb = [round(c * 255) for c in colorsys.hls_to_rgb(hue, light, sat)]
+        lum = _relative_luminance(*(c / 255.0 for c in rgb))
+        if 1.05 / (lum + 0.05) >= 4.5 or light <= 0.05:
+            break
+        light -= 0.02
+    return '#{:02X}{:02X}{:02X}'.format(*rgb)
+
 def _section(title):
     """Format a forensic-style section banner."""
     dashes = '-' * max(0, 80 - len(title) - 6)
@@ -330,6 +362,8 @@ class WordRsidColorizer:
         self.current_file = None
         self.last_save_path = None
         self.rsid_colors = {}
+        self.auto_assigned = set()       # rsids whose current colour came from auto-colour
+        self.auto_colour_var = None      # BooleanVar for the auto-colour checkbox
         self.rsid_rows = {}
         self.rsid_dividers = {}          # divider frames keyed by rsid, for filter show/hide
         self.rsid_order = []             # rsid values in display order, for filter re-pack
@@ -580,6 +614,19 @@ class WordRsidColorizer:
         SidebarButton(hdr, text='Clear All', command=self.clear_all_colors, padx=8, pady=3,
                       font=('Segoe UI', 8)).pack(side=tk.RIGHT, padx=8, pady=6)
 
+        # ── Auto-colour toggle ────────────────────────────────────────────────
+        # Its own row: a third control in the header would crowd the 290 px
+        # sidebar, and a checkbox shows clearly whether auto-colour is on.
+        auto_bar = tk.Frame(sidebar, bg=C['sidebar_bg'])
+        auto_bar.pack(fill=tk.X, padx=8, pady=(6, 0))
+        self.auto_colour_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(auto_bar, text='Auto-colour  (your own choices are kept)',
+                       variable=self.auto_colour_var,
+                       command=self.toggle_auto_colours,
+                       font=('Segoe UI', 8), bg=C['sidebar_bg'], fg=C['row_fg'],
+                       activebackground=C['sidebar_bg'], selectcolor='#FFFFFF',
+                       cursor='hand2', anchor=tk.W).pack(side=tk.LEFT)
+
         # ── Filter bar ────────────────────────────────────────────────────────
         filter_bar = tk.Frame(sidebar, bg=C['sidebar_bg'])
         filter_bar.pack(fill=tk.X, padx=8, pady=(6, 0))
@@ -689,6 +736,7 @@ class WordRsidColorizer:
             self.current_file = os.path.abspath(path)
             self.last_save_path = None
             self.rsid_colors.clear()
+            self.auto_assigned.clear()
             filename = os.path.basename(self.current_file)
             self.file_label.config(text=f'  {filename}')
             self.root.title(f'{APP_NAME}  v{APP_VERSION}  –  {filename}')
@@ -699,6 +747,9 @@ class WordRsidColorizer:
             if self.temp_dir:
                 shutil.rmtree(self.temp_dir, ignore_errors=True)
             self.temp_dir = tempfile.mkdtemp()
+            # The page map belongs to one document: without this, a report on
+            # a second document would reuse the first document's page numbers.
+            self._cached_page_map = {}
 
             self.source_hashes = _compute_file_hashes(self.current_file)
 
@@ -717,6 +768,8 @@ class WordRsidColorizer:
 
             self.rsid_counts = self.count_rsid_usage(rsid_values)
             self.create_rsid_rows(rsid_values)
+            if self.auto_colour_var is not None and self.auto_colour_var.get():
+                self._apply_auto_colours()
             self.update_preview()
             self._update_status()
 
@@ -894,25 +947,67 @@ class WordRsidColorizer:
         color = colorchooser.askcolor(title=f'Choose colour for rsid {rsid}')
         if color[1]:
             self.rsid_colors[rsid] = color[1]
+            self.auto_assigned.discard(rsid)   # a hand-picked colour always wins
             if rsid in self.rsid_rows:
                 self.rsid_rows[rsid].set_color(color[1])
             self.update_preview()
             self._update_status()
 
     def reset_color(self, rsid):
+        """Return one rsid to its default: its automatic colour while
+        auto-colour is on, otherwise no colour."""
         self.rsid_colors.pop(rsid, None)
-        if rsid in self.rsid_rows:
-            self.rsid_rows[rsid].clear_color()
+        self.auto_assigned.discard(rsid)
+        row = self.rsid_rows.get(rsid)
+        if self.auto_colour_var is not None and self.auto_colour_var.get() and row:
+            colour = _auto_colour_for_rsid(rsid)
+            self.rsid_colors[rsid] = colour
+            self.auto_assigned.add(rsid)
+            row.set_color(colour)
+        elif row:
+            row.clear_color()
         self.update_preview()
         self._update_status()
 
     def clear_all_colors(self):
+        """Remove every colour, manual and automatic, and turn auto-colour off."""
         for rsid in list(self.rsid_colors):
             self.rsid_colors.pop(rsid)
             if rsid in self.rsid_rows:
                 self.rsid_rows[rsid].clear_color()
+        self.auto_assigned.clear()
+        if self.auto_colour_var is not None:
+            self.auto_colour_var.set(False)
         self.update_preview()
         self._update_status()
+
+    def toggle_auto_colours(self):
+        """Checkbox handler: add or remove the automatic colours."""
+        if self.auto_colour_var.get():
+            self._apply_auto_colours()
+        else:
+            self._remove_auto_colours()
+        self.update_preview()
+        self._update_status()
+
+    def _apply_auto_colours(self):
+        """Give each rsid that has no hand-picked colour its automatic colour.
+        Applies to every rsid, including rows hidden by the filter."""
+        for rsid, row in self.rsid_rows.items():
+            if rsid in self.rsid_colors and rsid not in self.auto_assigned:
+                continue  # keep the user's own choice
+            colour = _auto_colour_for_rsid(rsid)
+            self.rsid_colors[rsid] = colour
+            self.auto_assigned.add(rsid)
+            row.set_color(colour)
+
+    def _remove_auto_colours(self):
+        """Remove only the automatic colours; hand-picked colours stay."""
+        for rsid in list(self.auto_assigned):
+            self.rsid_colors.pop(rsid, None)
+            if rsid in self.rsid_rows:
+                self.rsid_rows[rsid].clear_color()
+        self.auto_assigned.clear()
 
     def update_preview(self):
         if not self.document_tree:
@@ -1110,16 +1205,22 @@ class WordRsidColorizer:
             log_path = os.path.join(log_dir, f'{base}_colourization_{_now_utc_filename_stamp()}.log')
 
             if self.rsid_colors:
-                rows = [f'{"RSID Value":<14}{"Occurrences":>12}  f{"Colour (hex)":<14}{"RGB":<18}']
-                rows.append('-' * 60)
+                rows = [f'{"RSID Value":<14}{"Occurrences":>12}  {"Colour (hex)":<14}{"RGB":<18}{"Assigned":<8}']
+                rows.append('-' * 68)
                 items = sorted(self.rsid_colors.items(), key=lambda kv: -self.rsid_counts.get(kv[0], 0))
                 for rsid, hex_c in items:
                     occ = self.rsid_counts.get(rsid, 0)
-                    rows.append(f'{rsid:<14}{occ:>12}  {hex_c.upper():<14}{_hex_to_rgb_triple(hex_c):<18}')
+                    source = 'Auto' if rsid in self.auto_assigned else 'Manual'
+                    rows.append(f'{rsid:<14}{occ:>12}  {hex_c.upper():<14}{_hex_to_rgb_triple(hex_c):<18}{source:<8}')
                 colour_block = '\n'.join(rows) + '\n'
                 total_coloured = sum(self.rsid_counts.get(r, 0) for r in self.rsid_colors)
+                auto_on = bool(self.auto_colour_var is not None and self.auto_colour_var.get())
                 summary = (f'rsidR values coloured: {len(self.rsid_colors)} of {len(self.rsid_counts)} discovered\n'
-                           f'Affected runs:         {total_coloured}\n\n')
+                           f'Affected runs:         {total_coloured}\n'
+                           f'Auto-colour:           {"On" if auto_on else "Off"}'
+                           f' ({len(self.auto_assigned)} automatic, '
+                           f'{len(self.rsid_colors) - len(self.auto_assigned)} manual)\n'
+                           f'Auto-colour method:    {AUTO_COLOUR_METHOD}\n\n')
             else:
                 colour_block = '(No rsidR values were assigned a colour.)\n'
                 summary = ''
@@ -1156,7 +1257,10 @@ class WordRsidColorizer:
         total = len(self.rsid_rows)
         coloured = len(self.rsid_colors)
         if total:
-            self.status_var.set(f'  {coloured} of {total} rsidR value{"s" if total != 1 else ""} assigned a colour')
+            auto = len(self.auto_assigned)
+            auto_note = f'  ({auto} automatic, {coloured - auto} manual)' if auto else ''
+            self.status_var.set(f'  {coloured} of {total} rsidR value{"s" if total != 1 else ""} '
+                                f'assigned a colour{auto_note}')
         else:
             self.status_var.set('  No document loaded')
 
