@@ -22,7 +22,7 @@ except ImportError:
     win32com = None
 
 APP_NAME = 'Word rsidR Colorizer'
-APP_VERSION = '1.5'
+APP_VERSION = '1.5.1'
 
 # ---------------------------------------------------------------------------
 # Logger
@@ -1093,9 +1093,19 @@ class WordRsidColorizer:
                     return run_xml
                 return _inject_color_into_run_xml(run_xml, color_map[effective_rsid])
 
-            return re.sub(r'<w:r(?:\s[^>]*)?>.*?</w:r>', replace_run, para_xml, flags=re.DOTALL)
+            # The self-closing alternative comes first so that an empty run
+            # such as <w:r w:rsidR="..."/> is matched on its own instead of
+            # being read as an opening tag that swallows the next run.
+            return re.sub(r'<w:r(?:\s[^>]*)?/>|<w:r(?:\s[^>]*)?>.*?</w:r>',
+                          replace_run, para_xml, flags=re.DOTALL)
 
-        xml = re.sub(r'<w:p(?:\s[^>]*)?>.*?</w:p>', replace_paragraph, xml, flags=re.DOTALL)
+        # Same for paragraphs. Word writes an empty paragraph as a self-closing
+        # <w:p w:rsidR="..."/>. Versions 1.4 and 1.5 read that as an opening tag, so the
+        # match ran on to the end of the NEXT paragraph, and that paragraph's
+        # runs inherited the empty paragraph's rsidR. Their colour was then
+        # missing from the saved file even though the preview showed it.
+        xml = re.sub(r'<w:p(?:\s[^>]*)?/>|<w:p(?:\s[^>]*)?>.*?</w:p>',
+                     replace_paragraph, xml, flags=re.DOTALL)
         logger.info('document.xml modified successfully using effective run/paragraph rsidR values')
         return xml.encode('utf-8')
 
