@@ -4,6 +4,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 import re
 import os
+import posixpath
 import tempfile
 import shutil
 import logging
@@ -11,10 +12,12 @@ import atexit
 import hashlib
 import colorsys
 import platform
+import subprocess
 import socket
 import getpass
 from datetime import datetime, timezone
 from docx import Document
+from lxml import etree as LET
 
 try:
     import win32com.client
@@ -22,7 +25,7 @@ except ImportError:
     win32com = None
 
 APP_NAME = 'Word rsidR Colorizer'
-APP_VERSION = '1.5.1'
+APP_VERSION = '1.7.2'
 
 # ---------------------------------------------------------------------------
 # Logger
@@ -61,29 +64,363 @@ C = {
 }
 
 # ---------------------------------------------------------------------------
-# XML helpers
+# Story parts: body, headers, footers, footnotes, endnotes and comments
 # ---------------------------------------------------------------------------
-def _extract_namespace_map(xml_path):
-    ns_map = {}
-    try:
-        for event, elem in ET.iterparse(xml_path, events=['start-ns']):
-            prefix, uri = elem
-            ns_map[prefix] = uri
-    except Exception as exc:
-        logger.warning(f"Could not extract namespace map from {xml_path}: {exc}")
-    return ns_map
+# Version 1.6 reads and writes every part of the package that holds visible
+# text, using structured XML (lxml, installed with python-docx). Earlier
+# versions edited word/document.xml only, with regular expressions.
+W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+MC_NS = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
+PKG_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships'
 
-def _inject_color_into_run_xml(run_xml, hex_color):
-    color_tag = f'<w:color w:val="{hex_color}"/>'
-    if '<w:rPr>' in run_xml or '<w:rPr ' in run_xml:
-        run_xml = re.sub(r'<w:color\b[^/]*/>', '', run_xml)
-        run_xml = re.sub(r'(<w:rPr(?:\s[^>]*)?>\s*)',
-                         r'\1' + color_tag, run_xml, count=1)
-    else:
-        run_xml = re.sub(r'(<w:r(?:\s[^>]*)?>)',
-                         r'\1<w:rPr>' + color_tag + '</w:rPr>',
-                         run_xml, count=1)
-    return run_xml
+
+def _w(tag):
+    return f'{{{W_NS}}}{tag}'
+
+
+MC_FALLBACK = f'{{{MC_NS}}}Fallback'
+
+# Relationship types (last segment of the Type URI) of the parts that hold
+# visible text, and the order in which they are shown in preview and report.
+STORY_KINDS = ('header', 'footer', 'footnotes', 'endnotes', 'comments')
+KIND_ORDER = {'body': 0, 'header': 1, 'footer': 2,
+              'footnotes': 3, 'endnotes': 4, 'comments': 5}
+KIND_HEADINGS = {'body': 'Body', 'footnotes': 'Footnotes',
+                 'endnotes': 'Endnotes', 'comments': 'Comments'}
+
+# Child elements of w:rPr in the order the schema requires (CT_RPr). w:color
+# must follow the elements listed before it, or Word may reject the file.
+RPR_ORDER = ['rStyle', 'rFonts', 'b', 'bCs', 'i', 'iCs', 'caps', 'smallCaps',
+             'strike', 'dstrike', 'outline', 'shadow', 'emboss', 'imprint',
+             'noProof', 'snapToGrid', 'vanish', 'webHidden', 'color', 'spacing',
+             'w', 'kern', 'position', 'sz', 'szCs', 'highlight', 'u', 'effect',
+             'bdr', 'shd', 'fitText', 'vertAlign', 'rtl', 'cs', 'em', 'lang',
+             'eastAsianLayout', 'specVanish', 'oMath']
+_RPR_BEFORE_COLOR = {_w(t) for t in RPR_ORDER[:RPR_ORDER.index('color')]}
+
+_SEQ_RE = re.compile(r'\bSEQ\s+([^\s\\]+)', re.IGNORECASE)
+
+
+def _parse_xml(data):
+    """Parse XML bytes from the package without resolving entities or
+    touching the network (the document is untrusted evidence)."""
+    parser = LET.XMLParser(resolve_entities=False, no_network=True)
+    return LET.fromstring(data, parser)
+
+
+def _serialize_xml(root):
+    return LET.tostring(root, xml_declaration=True, encoding='UTF-8', standalone=True)
+
+
+def _natural_key(name):
+    return [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', name)]
+
+
+def _discover_story_parts(zf):
+    """Return [(part_name, kind, relationship_id)] for every text-bearing
+    part, found through word/_rels/document.xml.rels."""
+    parts = [('word/document.xml', 'body', None)]
+    try:
+        rels = _parse_xml(zf.read('word/_rels/document.xml.rels'))
+    except KeyError:
+        return parts
+    names = set(zf.namelist())
+    found = []
+    for rel in rels.iter(f'{{{PKG_REL_NS}}}Relationship'):
+        if rel.get('TargetMode') == 'External':
+            continue
+        kind = (rel.get('Type') or '').rsplit('/', 1)[-1]
+        if kind not in STORY_KINDS:
+            continue
+        target = rel.get('Target') or ''
+        if target.startswith('/'):
+            name = target.lstrip('/')
+        else:
+            name = posixpath.normpath(posixpath.join('word', target))
+        if name in names:
+            found.append((name, kind, rel.get('Id')))
+    found.sort(key=lambda t: (KIND_ORDER[t[1]], _natural_key(t[0])))
+    return parts + found
+
+
+def _header_footer_labels(body_root, found_parts):
+    """Describe where each header and footer is used, for example
+    'Header (section 1, first page)'."""
+    rid_to_name = {rid: name for name, kind, rid in found_parts
+                   if kind in ('header', 'footer')}
+    type_words = {'default': 'default', 'first': 'first page', 'even': 'even pages'}
+    uses = {}
+    section = 0
+    for sect in body_root.iter(_w('sectPr')):
+        parent = sect.getparent()
+        if parent is not None and parent.tag == _w('sectPrChange'):
+            continue  # a record of earlier section properties, not a section
+        section += 1
+        for ref in sect:
+            if ref.tag not in (_w('headerReference'), _w('footerReference')):
+                continue
+            name = rid_to_name.get(ref.get(f'{{{R_NS}}}id'))
+            if name:
+                kind = ref.get(_w('type'), 'default')
+                uses.setdefault(name, []).append(
+                    f'section {section}, {type_words.get(kind, kind)}')
+    labels = {}
+    for name, kind, _rid in found_parts:
+        if kind in ('header', 'footer'):
+            title = kind.capitalize()
+            where = uses.get(name)
+            labels[name] = (f'{title} ({"; ".join(where)})' if where else
+                            f'{title} ({posixpath.basename(name)}, not used by any section)')
+    return labels
+
+
+def _caption_style_ids(zf):
+    """Style IDs of the built-in Caption style (its ID can differ by language)."""
+    ids = set()
+    try:
+        root = _parse_xml(zf.read('word/styles.xml'))
+    except KeyError:
+        return {'Caption'}
+    for style in root.iter(_w('style')):
+        name = style.find(_w('name'))
+        if name is not None and (name.get(_w('val')) or '').strip().lower() == 'caption':
+            ids.add(style.get(_w('styleId')))
+    return ids or {'Caption'}
+
+
+def _walk(elem):
+    """Yield elem and its descendants in document order, skipping
+    mc:Fallback content, which repeats the mc:Choice content for older
+    readers and would otherwise be shown and counted twice."""
+    yield elem
+    for child in elem:
+        if isinstance(child.tag, str) and child.tag != MC_FALLBACK:
+            yield from _walk(child)
+
+
+def _owning_paragraph(elem):
+    return next(elem.iterancestors(_w('p')), None)
+
+
+def _effective_rsid(run):
+    """The run's own w:rsidR, otherwise its paragraph's w:rsidR."""
+    rsid = run.get(_w('rsidR'))
+    if rsid:
+        return rsid
+    para = _owning_paragraph(run)
+    return para.get(_w('rsidR')) if para is not None else None
+
+
+def _in_fallback(elem):
+    return any(a.tag == MC_FALLBACK for a in elem.iterancestors())
+
+
+def _paragraph_runs(para):
+    """Runs belonging to this paragraph itself: not to a text box inside it,
+    and not to an mc:Fallback copy."""
+    runs = []
+    for run in para.iter(_w('r')):
+        for anc in run.iterancestors():
+            if anc.tag == MC_FALLBACK:
+                break
+            if anc.tag == _w('p'):
+                if anc is para:
+                    runs.append(run)
+                break
+    return runs
+
+
+def _run_text(run):
+    """Visible text of a run, in order. Deleted text (w:delText) and field
+    codes (w:instrText) are not visible and are left out."""
+    out = []
+    for child in run:
+        tag = child.tag
+        if tag == _w('t'):
+            out.append(child.text or '')
+        elif tag == _w('tab'):
+            out.append('\t')
+        elif tag in (_w('br'), _w('cr')):
+            out.append('\n')
+        elif tag == _w('noBreakHyphen'):
+            out.append('-')
+    return ''.join(out)
+
+
+def _caption_label(para, caption_ids):
+    """'Caption (Figure)' or 'Caption (Table)' when the paragraph holds a SEQ
+    field (as Insert Caption creates), 'Caption' when it only uses the Caption
+    style, otherwise None."""
+    instr = []
+    for el in para.iter(_w('instrText'), _w('fldSimple')):
+        if _owning_paragraph(el) is not para or _in_fallback(el):
+            continue
+        if el.tag == _w('instrText'):
+            instr.append(el.text or '')
+        else:
+            instr.append(el.get(_w('instr')) or '')
+    match = _SEQ_RE.search(' '.join(instr))
+    if match:
+        return f'Caption ({match.group(1)})'
+    pstyle = para.find(f'{_w("pPr")}/{_w("pStyle")}')
+    if pstyle is not None and pstyle.get(_w('val')) in caption_ids:
+        return 'Caption'
+    return None
+
+
+_REF_KINDS = {_w('footnoteReference'): 'footnotes',
+              _w('endnoteReference'): 'endnotes',
+              _w('commentReference'): 'comments'}
+
+
+def _records_in(container, part_name, heading, item, caption_ids,
+                page_ref=None, main_story=False, ref_map=None):
+    """One record per paragraph with visible text inside *container*.
+
+    A record says where the paragraph is (heading, item, table cell, text box,
+    caption), how to find its page, its paragraph number and its text as
+    (text, effective rsidR) segments.
+    """
+    records = []
+    table_numbers, table_rows, row_cells, box_counts = {}, {}, {}, {}
+    main_no = local_no = 0
+    for el in _walk(container):
+        if el.tag == _w('tbl'):
+            table_numbers[el] = len(table_numbers) + 1
+            continue
+        if el.tag != _w('p'):
+            continue
+
+        chain, box = [], None
+        for anc in el.iterancestors():
+            if anc is container:
+                break
+            if anc.tag == _w('tc'):
+                row = next(anc.iterancestors(_w('tr')), None)
+                tbl = next(anc.iterancestors(_w('tbl')), None)
+                if row is None or tbl is None:
+                    continue
+                if tbl not in table_rows:
+                    table_rows[tbl] = [r for r in tbl.iter(_w('tr'))
+                                       if next(r.iterancestors(_w('tbl')), None) is tbl]
+                if row not in row_cells:
+                    row_cells[row] = [c for c in row.iter(_w('tc'))
+                                      if next(c.iterancestors(_w('tr')), None) is row]
+                chain.append(f'Table {table_numbers.get(tbl, "?")}, '
+                             f'row {table_rows[tbl].index(row) + 1}, '
+                             f'cell {row_cells[row].index(anc) + 1}')
+            elif anc.tag == _w('txbxContent'):
+                if box is None:
+                    box = anc
+                chain.append('Text box')
+        chain.reverse()
+
+        if box is None and main_story:
+            main_no += 1
+            para_no, pref = str(main_no), ('body', main_no)
+            for ref in el.iter(*_REF_KINDS):
+                ref_map.setdefault((_REF_KINDS[ref.tag], ref.get(_w('id'))), main_no)
+        elif box is not None:
+            box_counts[box] = box_counts.get(box, 0) + 1
+            para_no = f'{box_counts[box]} (text box)'
+            if main_story:
+                pref = ('body', main_no)  # page of the paragraph that anchors the box
+                chain = [c if c != 'Text box' else f'Text box in paragraph {main_no}' for c in chain]
+            else:
+                pref = page_ref
+        else:
+            local_no += 1
+            para_no, pref = str(local_no), page_ref
+
+        caption = _caption_label(el, caption_ids)
+        if caption:
+            chain.append(caption)
+
+        segments = [(_run_text(r), _effective_rsid(r)) for r in _paragraph_runs(el)]
+        segments = [(t, r) for t, r in segments if t]
+        if not ''.join(t for t, _ in segments).strip():
+            continue
+        context = ', '.join(chain)
+        location = item or heading
+        if context:
+            location = f'{location} – {context}'
+        records.append({
+            'part': part_name, 'heading': heading, 'item': item,
+            'context': context, 'location': location, 'page_ref': pref,
+            'para': para_no, 'para_rsid': el.get(_w('rsidR')),
+            'segments': segments,
+        })
+    return records
+
+
+def _collect_story_records(parts, caption_ids):
+    """Records for every story part, in preview/report order, and a map
+    from (note or comment kind, id) to the body paragraph holding its mark."""
+    records, ref_map = [], {}
+    for part in parts:
+        kind, root, name = part['kind'], part['root'], part['name']
+        if kind == 'body':
+            body = root.find(_w('body'))
+            if body is not None:
+                records += _records_in(body, name, 'Body', '', caption_ids,
+                                       main_story=True, ref_map=ref_map)
+        elif kind in ('header', 'footer'):
+            records += _records_in(root, name, part['label'], '', caption_ids)
+        elif kind in ('footnotes', 'endnotes'):
+            word = 'Footnote' if kind == 'footnotes' else 'Endnote'
+            number = 0
+            for note in root.findall(_w(kind[:-1])):
+                if note.get(_w('type')) not in (None, 'normal'):
+                    continue  # separators and continuation notices
+                number += 1
+                records += _records_in(note, name, part['label'], f'{word} {number}',
+                                       caption_ids, page_ref=(kind, note.get(_w('id'))))
+        elif kind == 'comments':
+            for comment in root.findall(_w('comment')):
+                cid = comment.get(_w('id'))
+                author = comment.get(_w('author')) or 'unknown author'
+                records += _records_in(comment, name, part['label'],
+                                       f'Comment {cid} – {author}', caption_ids,
+                                       page_ref=('comments', cid))
+    return records, ref_map
+
+
+def _set_run_colour(run, hex_color):
+    """Give a run a direct colour, replacing any colour (including a theme
+    colour) it already has, and keeping w:rPr in schema order."""
+    rpr = run.find(_w('rPr'))
+    if rpr is None:
+        rpr = LET.Element(_w('rPr'))
+        run.insert(0, rpr)
+    for old in rpr.findall(_w('color')):
+        rpr.remove(old)
+    color = LET.Element(_w('color'))
+    color.set(_w('val'), hex_color)
+    position = 0
+    for index, child in enumerate(rpr):
+        if child.tag in _RPR_BEFORE_COLOR:
+            position = index + 1
+    rpr.insert(position, color)
+
+
+def _colour_story_part(root, color_map):
+    """Colour every run whose effective rsidR has a colour, including runs in
+    mc:Fallback copies so older readers show the same colours.
+
+    Returns (runs coloured, text runs coloured); the second count leaves out
+    runs with no visible text and mc:Fallback copies.
+    """
+    runs = text_runs = 0
+    for run in root.iter(_w('r')):
+        colour = color_map.get(_effective_rsid(run))
+        if colour is None:
+            continue
+        _set_run_colour(run, colour)
+        runs += 1
+        if _run_text(run).strip() and not _in_fallback(run):
+            text_runs += 1
+    return runs, text_runs
 
 # ---------------------------------------------------------------------------
 # Forensic helpers
@@ -348,6 +685,110 @@ class RsidRow(tk.Frame):
             except Exception:
                 pass
 
+def _reveal_in_file_manager(path):
+    """Open the folder holding *path* in the system file manager, with the
+    file selected where the platform supports it."""
+    path = os.path.normpath(os.path.abspath(path))
+    folder = os.path.dirname(path)
+    system = platform.system()
+    if system == 'Windows':
+        if os.path.exists(path):
+            subprocess.Popen(['explorer', '/select,', path])
+        else:
+            os.startfile(folder)
+    elif system == 'Darwin':
+        subprocess.Popen(['open', '-R', path] if os.path.exists(path) else ['open', folder])
+    else:
+        subprocess.Popen(['xdg-open', folder])
+
+
+def _open_with_default_app(path):
+    """Open a file with the application the system associates with it
+    (Microsoft Word, for a .docx report)."""
+    system = platform.system()
+    if system == 'Windows':
+        os.startfile(path)
+    elif system == 'Darwin':
+        subprocess.Popen(['open', path])
+    else:
+        subprocess.Popen(['xdg-open', path])
+
+
+class FilesCreatedDialog(tk.Toplevel):
+    """Modal window listing the files an action created, with Open Folder
+    (opens the folder of the first file listed) and Close."""
+
+    def __init__(self, parent, title, heading, files):
+        # files: list of (description, path) or (description, None, message).
+        # A path of None with no message means the file could not be written;
+        # the earlier warning gave the reason.
+        super().__init__(parent)
+        self.withdraw()
+        self.title(title)
+        self.configure(bg=C['page_bg'])
+        self.resizable(False, False)
+        self.transient(parent)
+
+        tk.Label(self, text=heading, font=('Segoe UI', 10, 'bold'),
+                 bg=C['ribbon_bg'], fg=C['ribbon_fg'], padx=16, pady=10,
+                 anchor=tk.W).pack(fill=tk.X)
+
+        body = tk.Frame(self, bg=C['page_bg'], padx=16, pady=8)
+        body.pack(fill=tk.BOTH, expand=True)
+        self._folder_target = None
+        for entry in files:
+            description, file_path = entry[0], entry[1]
+            message = entry[2] if len(entry) > 2 else None
+            tk.Label(body, text=description, font=('Segoe UI', 8),
+                     bg=C['page_bg'], fg=C['text_muted'], anchor=tk.W).pack(fill=tk.X, pady=(8, 0))
+            if file_path:
+                if self._folder_target is None:
+                    self._folder_target = file_path
+                tk.Label(body, text=os.path.basename(file_path), font=('Segoe UI', 9, 'bold'),
+                         bg=C['page_bg'], fg=C['row_fg'], anchor=tk.W).pack(fill=tk.X)
+                tk.Label(body, text=os.path.dirname(file_path), font=('Segoe UI', 8),
+                         bg=C['page_bg'], fg=C['text_muted'], anchor=tk.W,
+                         justify=tk.LEFT, wraplength=520).pack(fill=tk.X)
+            elif message:
+                tk.Label(body, text=message, font=('Segoe UI', 9, 'italic'),
+                         bg=C['page_bg'], fg=C['text_muted'], anchor=tk.W,
+                         justify=tk.LEFT, wraplength=520).pack(fill=tk.X)
+            else:
+                tk.Label(body, text='Not written. See the warning shown before this window.',
+                         font=('Segoe UI', 9), bg=C['page_bg'], fg='#A4262C',
+                         anchor=tk.W).pack(fill=tk.X)
+
+        bar = tk.Frame(self, bg=C['sidebar_bg'], padx=16, pady=10)
+        bar.pack(fill=tk.X)
+        close_btn = RibbonButton(bar, text='Close', command=self.destroy)
+        close_btn.pack(side=tk.RIGHT)
+        if self._folder_target:
+            RibbonButton(bar, text='Open Folder', command=self._open_folder).pack(side=tk.RIGHT, padx=(0, 8))
+
+        self.bind('<Escape>', lambda e: self.destroy())
+        self.protocol('WM_DELETE_WINDOW', self.destroy)
+
+        # Centre over the main window, then make the window modal.
+        self.update_idletasks()
+        width = max(self.winfo_reqwidth(), 420)
+        x = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry(f'{width}x{self.winfo_reqheight()}+{max(x, 0)}+{max(y, 0)}')
+        self.deiconify()
+        self.grab_set()
+        close_btn.focus_set()
+        self.wait_window()
+
+    def _open_folder(self):
+        try:
+            _reveal_in_file_manager(self._folder_target)
+        except Exception as exc:
+            logger.exception('Could not open folder')
+            messagebox.showerror('Open Folder', f'Could not open the folder:\n{exc}', parent=self)
+            return
+        self.destroy()
+
+
 # ---------------------------------------------------------------------------
 # Main WordRsidColorizer Application
 # ---------------------------------------------------------------------------
@@ -360,9 +801,12 @@ class WordRsidColorizer:
         self.root.configure(bg=C['app_bg'])
 
         self.current_file = None
-        self.last_save_path = None
+        self.exam_log_path = None         # examination log of the open document
+        self.report_path = None           # RSID report generated for the open document
+        self.report_btn = None            # ribbon button: Generate Report / Open Report
         self.rsid_colors = {}
         self.auto_assigned = set()       # rsids whose current colour came from auto-colour
+        self.auto_excluded = set()       # rsids reset while auto-colour is on: left uncoloured
         self.auto_colour_var = None      # BooleanVar for the auto-colour checkbox
         self.rsid_rows = {}
         self.rsid_dividers = {}          # divider frames keyed by rsid, for filter show/hide
@@ -370,9 +814,10 @@ class WordRsidColorizer:
         self.filter_var = None           # StringVar for the filter entry
         self.filter_clear_btn = None     # '×' label shown when filter is non-empty
         self.rsid_counts = {}            
-        self.document_xml = None
-        self.document_tree = None
-        self.document_ns_map = {}
+        self.parts = []                  # story parts: body, headers, footers, notes, comments
+        self.records = []                # one record per paragraph with visible text
+        self.ref_map = {}                # (kind, id) -> body paragraph with the note/comment mark
+        self.last_save_stats = {}        # part name -> text runs coloured in the last save
         self.temp_dir = None
         self._cached_page_map = {}
 
@@ -467,97 +912,90 @@ class WordRsidColorizer:
         return page_map
 
     def generate_report(self):
-        """Forensic extraction reporting out RSID blocks indexed via Paragraph ordering."""
-        if not self.current_file or not self.document_tree:
+        """Forensic report: for each active rsidR value, the text it covers in
+        the body, headers, footers, footnotes, endnotes and comments."""
+        if not self.current_file or not self.parts:
             messagebox.showwarning('Warning', 'No document loaded.')
             return
-        
+
+        base = os.path.splitext(os.path.basename(self.current_file))[0]
         save_path = filedialog.asksaveasfilename(
             title='Save RSID Report',
             defaultextension='.docx',
+            initialdir=os.path.dirname(self.current_file),
+            initialfile=f'{base}_rsid_report_{_now_utc_filename_stamp()}.docx',
             filetypes=[('Word Documents', '*.docx'), ('All Files', '*.*')])
         if not save_path:
+            return
+        if os.path.abspath(save_path) == os.path.abspath(self.current_file):
+            messagebox.showerror('Report Error', 'Choose a different file name: the source '
+                                 'document must not be overwritten.')
             return
 
         try:
             doc = Document()
-            doc.add_heading(f'RSID Forensic Mapping Report', level=0)
+            doc.add_heading('RSID Forensic Mapping Report', level=0)
             doc.add_paragraph(f'Source Document File: {os.path.basename(self.current_file)}')
-                        
-            # Extract and inject the MD5 hash into the report body
             md5_str = self.source_hashes['md5'] if self.source_hashes else 'Unknown'
             doc.add_paragraph(f'Source Document MD5: {md5_str}')
-            
             doc.add_paragraph(f'Generated on Reference Time: {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}')
-            
-            page_map = self._build_paragraph_page_map()
-            active_rsids = sorted([r for r, c in self.rsid_counts.items() if c > 0])
-            w_ns = self.namespaces['w']
-            root = self.document_tree.getroot()
-            
-            for rsid in active_rsids:
-                paragraphs_found = []
-                para_num = 0
-                
-                for para in root.findall('.//w:p', self.namespaces):
-                    para_num += 1
-                    para_rsid = para.get(f'{{{w_ns}}}rsidR')
+            doc.add_paragraph(f'Generated by: {APP_NAME} v{APP_VERSION}')
+            doc.add_paragraph('Parts examined: ' + '; '.join(
+                f'{p["label"]} ({p["name"]})' for p in self.parts))
+            doc.add_paragraph(
+                'Location gives the part of the document that holds the text (body, header, footer, '
+                'footnote, endnote or comment) and, where relevant, its table cell, text box or caption. '
+                'Paragraph # counts body paragraphs from the start of the document; for a text box, header, '
+                'footer, note or comment it counts paragraphs within that item. Page # for a footnote, '
+                'endnote or comment is the page of its reference mark in the body, and for a text box the '
+                'page of the paragraph it is anchored to. Headers and footers appear on several pages and '
+                'show "—". Page numbers need Microsoft Word; "?" means a page could not be determined.')
 
-                    match_found = False
-                    para_text_parts = []
-                    
-                    for run in para.findall('.//w:r', self.namespaces):
-                        run_rsid = run.get(f'{{{w_ns}}}rsidR')
-                        effective_rsid = run_rsid or para_rsid
-                        
-                        if effective_rsid == rsid:
-                            match_found = True
-                            parts = []
-                            for t in run.findall('./w:t', self.namespaces):
-                                if t.text:
-                                    parts.append(t.text)
-                            for _ in run.findall('./w:tab', self.namespaces):
-                                parts.append('\t')
-                            for _ in run.findall('./w:br', self.namespaces):
-                                parts.append('\n')
-                            if parts:
-                                para_text_parts.append(''.join(parts))
-                                
-                    if not match_found and para_rsid == rsid:
-                        full_parts = []
-                        for run in para.findall('.//w:r', self.namespaces):
-                            for t in run.findall('./w:t', self.namespaces):
-                                if t.text:
-                                    full_parts.append(t.text)
-                        if full_parts:
-                            para_text_parts.append(''.join(full_parts))
-                            match_found = True
-                            
-                    if match_found and para_text_parts:
-                        combined_text = ''.join(para_text_parts).strip()
-                        if combined_text:
-                            paragraphs_found.append((page_map.get(para_num, '?'), para_num, combined_text))
-                            
-                if paragraphs_found:
-                    doc.add_heading(f'RSID Value Reference: {rsid}', level=1)
-                    table = doc.add_table(rows=1, cols=3)
-                    table.style = 'Table Grid'
-                    hdr_cells = table.rows[0].cells
-                    hdr_cells[0].text = 'Page #'
-                    hdr_cells[1].text = 'Paragraph #'
-                    hdr_cells[2].text = 'Extracted Text Segments'
-                    
-                    for page_num, p_num, text in paragraphs_found:
-                        row_cells = table.add_row().cells
-                        row_cells[0].text = str(page_num)
-                        row_cells[1].text = str(p_num)
-                        row_cells[2].text = text
-            
+            page_map = self._build_paragraph_page_map()
+            active_rsids = sorted(r for r, c in self.rsid_counts.items() if c > 0)
+
+            for rsid in active_rsids:
+                rows = []
+                for rec in self.records:
+                    text = ''.join(t for t, r in rec['segments'] if r == rsid)
+                    if not text.strip() and rec['para_rsid'] == rsid:
+                        text = ''.join(t for t, _ in rec['segments'])
+                    text = text.strip()
+                    if text:
+                        rows.append((rec['location'], self._page_for(rec['page_ref'], page_map),
+                                     rec['para'], text))
+                if not rows:
+                    continue
+                doc.add_heading(f'RSID Value Reference: {rsid}', level=1)
+                table = doc.add_table(rows=1, cols=4)
+                table.style = 'Table Grid'
+                for cell, title in zip(table.rows[0].cells,
+                                       ('Location', 'Page #', 'Paragraph #', 'Extracted Text Segments')):
+                    cell.text = title
+                for row in rows:
+                    for cell, value in zip(table.add_row().cells, row):
+                        cell.text = str(value)
+
             doc.save(save_path)
-            messagebox.showinfo('Success', f'Forensic RSID Mapping Report saved successfully to:\n{save_path}')
+            self.report_path = os.path.abspath(save_path)
+            self._update_report_button()
+            FilesCreatedDialog(self.root, 'RSID Report Saved',
+                               'The RSID report has been saved.',
+                               [('RSID report', os.path.abspath(save_path))])
         except Exception as exc:
             logger.exception('Failed to generate report')
             messagebox.showerror('Report Error', f'Failed to generate report framework:\n{exc}')
+
+    def _page_for(self, page_ref, page_map):
+        """Page number for a record: its own body paragraph, the paragraph
+        holding a note or comment mark, or '—' for headers and footers."""
+        if page_ref is None:
+            return '—'
+        kind, key = page_ref
+        if kind == 'body':
+            return page_map.get(key, '?')
+        para_no = self.ref_map.get((kind, key))
+        return page_map.get(para_no, '?') if para_no else '?'
 
     def _build_ui(self):
         ribbon = tk.Frame(self.root, bg=C['ribbon_bg'], height=48)
@@ -572,9 +1010,9 @@ class WordRsidColorizer:
         tk.Frame(ribbon, bg='#4A72B0', width=1).pack(side=tk.LEFT, fill=tk.Y, pady=8)
 
         RibbonButton(ribbon, text='Open Document', command=self.select_file).pack(side=tk.LEFT, padx=(12, 2), pady=8)
-        RibbonButton(ribbon, text='Save', command=self.save_document).pack(side=tk.LEFT, padx=2, pady=8)
         RibbonButton(ribbon, text='Save As…', command=self.save_document_as).pack(side=tk.LEFT, padx=2, pady=8)
-        RibbonButton(ribbon, text='Generate Report', command=self.generate_report).pack(side=tk.LEFT, padx=(12,2), pady=8)
+        self.report_btn = RibbonButton(ribbon, text='Generate Report', command=self.report_action)
+        self.report_btn.pack(side=tk.LEFT, padx=(12, 2), pady=8)
 
         status_bar = tk.Frame(self.root, bg=C['status_bg'], height=26)
         status_bar.pack(fill=tk.X, side=tk.BOTTOM)
@@ -734,15 +1172,18 @@ class WordRsidColorizer:
             filetypes=[('Word Documents', '*.docx'), ('All Files', '*.*')])
         if path:
             self.current_file = os.path.abspath(path)
-            self.last_save_path = None
             self.rsid_colors.clear()
             self.auto_assigned.clear()
+            self.auto_excluded.clear()
             filename = os.path.basename(self.current_file)
             self.file_label.config(text=f'  {filename}')
             self.root.title(f'{APP_NAME}  v{APP_VERSION}  –  {filename}')
             self.load_document()
 
     def load_document(self):
+        self.exam_log_path = None
+        self.report_path = None
+        self._update_report_button()
         try:
             if self.temp_dir:
                 shutil.rmtree(self.temp_dir, ignore_errors=True)
@@ -763,8 +1204,7 @@ class WordRsidColorizer:
 
             settings_path = os.path.join(self.temp_dir, 'word', 'settings.xml')
             rsid_values = self.extract_rsid_values(settings_path)
-            doc_path = os.path.join(self.temp_dir, 'word', 'document.xml')
-            self.load_document_xml(doc_path)
+            self.load_story_parts()
 
             self.rsid_counts = self.count_rsid_usage(rsid_values)
             self.create_rsid_rows(rsid_values)
@@ -774,52 +1214,112 @@ class WordRsidColorizer:
             self._update_status()
 
             log_path = self._write_examination_log()
+            self.exam_log_path = log_path
             if log_path:
                 self.status_var.set(
                     f'  {self.status_var.get().strip()}   •   '
                     f'Examination log: {os.path.basename(log_path)}')
+
+            self._offer_report()
         except Exception as exc:
             logger.exception('Failed to load document')
             messagebox.showerror('Error', f'Failed to load document:\n{exc}')
 
-    def save_document(self):
-        if not self.current_file or not self.document_xml:
-            messagebox.showwarning('Warning', 'No document loaded.')
+    def _update_report_button(self):
+        if self.report_btn is not None:
+            self.report_btn.config(text='Open Report' if self.report_path else 'Generate Report')
+
+    def report_action(self):
+        """Ribbon button: open the report already generated for this document,
+        or generate one. The report does not depend on colours, so one report
+        per opened document is enough; reopening the document starts afresh."""
+        if not self.report_path:
+            self.generate_report()
             return
-        if self.last_save_path:
-            self._write_document(self.last_save_path)
-        else:
-            self.save_document_as()
+        if os.path.isfile(self.report_path):
+            try:
+                _open_with_default_app(self.report_path)
+            except Exception as exc:
+                logger.exception('Could not open report')
+                messagebox.showerror('Open Report', f'Could not open the report:\n{self.report_path}\n\n{exc}')
+            return
+        missing = self.report_path
+        self.report_path = None
+        self._update_report_button()
+        if messagebox.askyesno(
+                'Report Not Found',
+                f'The RSID report generated for this document can no longer be found:\n{missing}\n\n'
+                'It may have been moved, renamed or deleted. Generate a new report?',
+                parent=self.root):
+            self.generate_report()
+
+    def _offer_report(self):
+        """After a document opens, offer to generate the RSID report, which
+        helps the examiner decide which rsidR values to colour."""
+        if not self.parts:
+            return
+        if messagebox.askyesno(
+                'Generate RSID Report?',
+                'Would you like to generate an RSID report for this document now?\n\n'
+                'The report lists the text associated with each rsidR value, with its '
+                'location, page and paragraph, to help you decide which values to colour.\n\n'
+                'Page numbers need Microsoft Word and can take a moment on long documents. '
+                'You can also generate the report later with Generate Report.',
+                parent=self.root):
+            self.generate_report()
 
     def save_document_as(self):
-        if not self.current_file or not self.document_xml:
+        if not self.current_file or not self.parts:
             messagebox.showwarning('Warning', 'No document loaded.')
             return
+        # Suggest a new, timestamped name so earlier colourized copies are kept
+        # unless the user deliberately picks an existing file (the dialog then
+        # asks before replacing it).
+        base = os.path.splitext(os.path.basename(self.current_file))[0]
         save_path = filedialog.asksaveasfilename(
-            title='Save Coloured Document', defaultextension='.docx',
+            title='Save Colourized Copy As', defaultextension='.docx',
+            initialdir=os.path.dirname(self.current_file),
+            initialfile=f'{base}_colourized_{_now_utc_filename_stamp()}.docx',
             filetypes=[('Word Documents', '*.docx'), ('All Files', '*.*')])
         if save_path:
             self._write_document(save_path)
 
     def _write_document(self, save_path):
         try:
-            modified_bytes = self.build_modified_document_xml()
+            if os.path.abspath(save_path) == os.path.abspath(self.current_file):
+                messagebox.showerror('Save Error', 'Choose a different file name: the source '
+                                     'document must not be overwritten.')
+                return
+            modified, self.last_save_stats = self.build_modified_parts()
             with zipfile.ZipFile(self.current_file, 'r') as zip_in, \
                  zipfile.ZipFile(save_path, 'w') as zip_out:
                 for item in zip_in.infolist():
-                    if item.filename == 'word/document.xml':
+                    if item.filename in modified:
                         info = zipfile.ZipInfo(filename=item.filename, date_time=item.date_time)
-                        zip_out.writestr(info, modified_bytes, compress_type=item.compress_type)
+                        zip_out.writestr(info, modified[item.filename], compress_type=item.compress_type)
                     else:
                         zip_out.writestr(item, zip_in.read(item.filename))
 
-            self.last_save_path = os.path.abspath(save_path)
-            logger.info(f'Document saved to {self.last_save_path}')
+            out_path = os.path.abspath(save_path)
+            logger.info(f'Document saved to {out_path}')
 
-            output_hashes = _compute_file_hashes(self.last_save_path)
-            log_path = self._write_colourization_log(self.last_save_path, output_hashes)
-            log_note = f'\n\nForensic log: {log_path}' if log_path else ''
-            messagebox.showinfo('Saved', f'Document saved to:\n{self.last_save_path}{log_note}')
+            output_hashes = _compute_file_hashes(out_path)
+            log_path = self._write_colourization_log(out_path, output_hashes)
+            files = [('Colourized document', out_path),
+                     ('Colourization log', log_path)]
+            if self.exam_log_path:
+                files.append(('Examination log (written when the source document was opened)',
+                              self.exam_log_path))
+            if self.report_path and os.path.isfile(self.report_path):
+                files.append(('RSID report (generated earlier for this document)', self.report_path))
+            elif self.report_path:
+                files.append(('RSID report', None,
+                              f'Generated earlier but can no longer be found: {self.report_path}'))
+            else:
+                files.append(('RSID report', None,
+                              'Not generated for this document yet. Use Generate Report to create it.'))
+            FilesCreatedDialog(self.root, 'Colourized Copy Saved',
+                               'The colourized copy has been saved.', files)
         except Exception as exc:
             logger.exception('Failed to save document')
             messagebox.showerror('Save Error', f'Failed to save document:\n{exc}')
@@ -847,31 +1347,33 @@ class WordRsidColorizer:
             logger.exception('Error extracting rsid values')
         return sorted(rsid_values)
 
-    def load_document_xml(self, doc_path):
-        try:
-            self.document_ns_map = _extract_namespace_map(doc_path)
-            for prefix, uri in self.document_ns_map.items():
-                ET.register_namespace(prefix, uri)
-            with open(doc_path, 'r', encoding='utf-8') as f:
-                self.document_xml = f.read()
-            self.document_tree = ET.parse(doc_path)
-        except Exception as exc:
-            logger.exception('Error loading document.xml')
-            raise
+    def load_story_parts(self):
+        """Read every text-bearing part of the package: the body, headers,
+        footers, footnotes, endnotes and comments."""
+        with zipfile.ZipFile(self.current_file, 'r') as zf:
+            found = _discover_story_parts(zf)
+            parts = [{'name': name, 'kind': kind, 'root': _parse_xml(zf.read(name))}
+                     for name, kind, _rid in found]
+            caption_ids = _caption_style_ids(zf)
+        labels = _header_footer_labels(parts[0]['root'], found)
+        for part in parts:
+            part['label'] = labels.get(part['name']) or KIND_HEADINGS.get(part['kind'], part['name'])
+        self.parts = parts
+        self.records, self.ref_map = _collect_story_records(parts, caption_ids)
+        logger.info('Story parts loaded: ' + ', '.join(p['name'] for p in parts))
 
     def count_rsid_usage(self, rsid_values):
+        """Count w:rsidR attributes in every story part (mc:Fallback copies
+        are not counted twice)."""
         counts = {r: 0 for r in rsid_values}
+        attr = _w('rsidR')
         try:
-            if not self.document_tree:
-                return counts
-            root = self.document_tree.getroot()
-            w = self.namespaces['w']
-            for elem in root.iter():
-                for attr in (f'{{{w}}}rsidR',):
+            for part in self.parts:
+                for elem in _walk(part['root']):
                     val = elem.get(attr)
                     if val and val in counts:
                         counts[val] += 1
-        except Exception as exc:
+        except Exception:
             logger.exception('Error counting rsid usage')
         return counts
 
@@ -948,24 +1450,39 @@ class WordRsidColorizer:
         if color[1]:
             self.rsid_colors[rsid] = color[1]
             self.auto_assigned.discard(rsid)   # a hand-picked colour always wins
+            self.auto_excluded.discard(rsid)
             if rsid in self.rsid_rows:
                 self.rsid_rows[rsid].set_color(color[1])
             self.update_preview()
             self._update_status()
 
     def reset_color(self, rsid):
-        """Return one rsid to its default: its automatic colour while
-        auto-colour is on, otherwise no colour."""
+        """Step one level back.
+
+        - A hand-picked colour returns to the automatic colour while
+          auto-colour is on, otherwise to no colour.
+        - An automatic colour is removed. Auto-colour then leaves this rsid
+          uncoloured until auto-colour is turned off and on again or another
+          document is opened. (Before v1.7.1, Reset re-applied the same
+          automatic colour, so it appeared to do nothing.)
+        """
+        auto_on = self.auto_colour_var is not None and self.auto_colour_var.get()
+        was_manual = rsid in self.rsid_colors and rsid not in self.auto_assigned
         self.rsid_colors.pop(rsid, None)
         self.auto_assigned.discard(rsid)
         row = self.rsid_rows.get(rsid)
-        if self.auto_colour_var is not None and self.auto_colour_var.get() and row:
+        if auto_on and was_manual:
             colour = _auto_colour_for_rsid(rsid)
             self.rsid_colors[rsid] = colour
             self.auto_assigned.add(rsid)
-            row.set_color(colour)
-        elif row:
-            row.clear_color()
+            self.auto_excluded.discard(rsid)
+            if row:
+                row.set_color(colour)
+        else:
+            if auto_on:
+                self.auto_excluded.add(rsid)
+            if row:
+                row.clear_color()
         self.update_preview()
         self._update_status()
 
@@ -976,6 +1493,7 @@ class WordRsidColorizer:
             if rsid in self.rsid_rows:
                 self.rsid_rows[rsid].clear_color()
         self.auto_assigned.clear()
+        self.auto_excluded.clear()
         if self.auto_colour_var is not None:
             self.auto_colour_var.set(False)
         self.update_preview()
@@ -996,118 +1514,82 @@ class WordRsidColorizer:
         for rsid, row in self.rsid_rows.items():
             if rsid in self.rsid_colors and rsid not in self.auto_assigned:
                 continue  # keep the user's own choice
+            if rsid in self.auto_excluded:
+                continue  # the user reset this value while auto-colour was on
             colour = _auto_colour_for_rsid(rsid)
             self.rsid_colors[rsid] = colour
             self.auto_assigned.add(rsid)
             row.set_color(colour)
 
     def _remove_auto_colours(self):
-        """Remove only the automatic colours; hand-picked colours stay."""
+        """Remove only the automatic colours; hand-picked colours stay.
+        Values reset while auto-colour was on are no longer set aside, so
+        turning auto-colour on again colours them too."""
         for rsid in list(self.auto_assigned):
             self.rsid_colors.pop(rsid, None)
             if rsid in self.rsid_rows:
                 self.rsid_rows[rsid].clear_color()
         self.auto_assigned.clear()
+        self.auto_excluded.clear()
 
     def update_preview(self):
-        if not self.document_tree:
+        if not self.parts:
             return
         try:
-            text_content = self.extract_text_with_rsid()
-            self.preview_text.config(state=tk.NORMAL)
-            self.preview_text.delete(1.0, tk.END)
+            text = self.preview_text
+            text.config(state=tk.NORMAL)
+            text.delete(1.0, tk.END)
 
             for rsid, color in self.rsid_colors.items():
-                self.preview_text.tag_configure(f'rsid_{rsid}', foreground=color, font=('Cambria', 11, 'bold'))
-            self.preview_text.tag_configure('default', font=('Cambria', 11), foreground='#1A1A1A')
+                text.tag_configure(f'rsid_{rsid}', foreground=color, font=('Cambria', 11, 'bold'))
+            text.tag_configure('default', font=('Cambria', 11), foreground='#1A1A1A')
+            text.tag_configure('heading', font=('Segoe UI', 9, 'bold'), foreground=C['ribbon_bg'])
+            text.tag_configure('item', font=('Segoe UI', 9, 'bold'), foreground=C['text_muted'])
+            text.tag_configure('context', font=('Segoe UI', 8, 'italic'), foreground=C['text_muted'])
 
-            for text, rsid in text_content:
-                tag = f'rsid_{rsid}' if rsid and rsid in self.rsid_colors else 'default'
-                self.preview_text.insert(tk.END, text, tag)
-            self.preview_text.config(state=tk.DISABLED)
-        except Exception as exc:
+            last_heading = last_item = last_context = None
+            for rec in self.records:
+                if rec['heading'] != last_heading:
+                    gap = '\n' if last_heading is not None else ''
+                    text.insert(tk.END, f'{gap}── {rec["heading"].upper()} ──\n\n', 'heading')
+                    last_heading, last_item, last_context = rec['heading'], None, None
+                if rec['item'] and rec['item'] != last_item:
+                    text.insert(tk.END, f'{rec["item"]}\n', 'item')
+                    last_item, last_context = rec['item'], None
+                if rec['context'] != last_context:
+                    if rec['context']:
+                        text.insert(tk.END, f'[{rec["context"]}]\n', 'context')
+                    last_context = rec['context']
+                for segment, rsid in rec['segments']:
+                    tag = f'rsid_{rsid}' if rsid and rsid in self.rsid_colors else 'default'
+                    text.insert(tk.END, segment, tag)
+                text.insert(tk.END, '\n\n')
+            text.config(state=tk.DISABLED)
+        except Exception:
             logger.exception('Error updating preview')
 
-    def extract_text_with_rsid(self):
-        text_content = []
-        try:
-            root = self.document_tree.getroot()
-            w = self.namespaces['w']
-            for para in root.findall('.//w:p', self.namespaces):
-                para_rsid = para.get(f'{{{w}}}rsidR')
-                para_text = []
-                for run in para.findall('.//w:r', self.namespaces):
-                    run_rsid = run.get(f'{{{w}}}rsidR')
-                    effective = run_rsid or para_rsid
-                    parts = []
-                    for t in run.findall('./w:t', self.namespaces):
-                        if t.text:
-                            parts.append(t.text)
-                    for _ in run.findall('./w:tab', self.namespaces):
-                        parts.append('\t')
-                    for _ in run.findall('./w:br', self.namespaces):
-                        parts.append('\n')
-                    if parts:
-                        para_text.append((''.join(parts), effective))
-                if para_text:
-                    text_content.extend(para_text)
-                    text_content.append(('\n\n', None))
-                elif para_rsid:
-                    text_content.append(('\n', para_rsid))
-        except Exception as exc:
-            logger.exception('Error extracting text with rsid')
-        return text_content
+    def build_modified_parts(self):
+        """Colour runs in every story part. Returns ({part name: new XML
+        bytes} for the parts that changed, {part name: text runs coloured}).
 
-    def build_modified_document_xml(self):
-        if not self.document_xml:
-            raise RuntimeError('No document XML loaded.')
-        if not self.rsid_colors:
-            return self.document_xml.encode('utf-8')
-
+        Preview, report and save share one rule: a run's own w:rsidR, else its
+        paragraph's w:rsidR (the paragraph inside a text box, for box text).
+        """
+        if not self.parts:
+            raise RuntimeError('No document loaded.')
         color_map = {rsid: color.lstrip('#').upper() for rsid, color in self.rsid_colors.items()}
-        xml = self.document_xml
-
-        # Use the same effective-rsidR rule as the preview and report: a run's
-        # explicit w:rsidR takes precedence; otherwise it inherits w:rsidR from
-        # its containing paragraph. Version 1.3 only coloured explicit run rsidR
-        # values during save, which caused some preview colours to disappear.
-        def replace_paragraph(pm):
-            para_xml = pm.group(0)
-            start_tag = re.match(r'<w:p(?:\s[^>]*)?>', para_xml, flags=re.DOTALL)
-            para_rsid = None
-            if start_tag:
-                m = re.search(r'w:rsidR="([^"]+)"', start_tag.group(0))
-                if m:
-                    para_rsid = m.group(1)
-
-            def replace_run(rm):
-                run_xml = rm.group(0)
-                run_start = re.match(r'<w:r(?:\s[^>]*)?>', run_xml, flags=re.DOTALL)
-                run_rsid = None
-                if run_start:
-                    m = re.search(r'w:rsidR="([^"]+)"', run_start.group(0))
-                    if m:
-                        run_rsid = m.group(1)
-                effective_rsid = run_rsid or para_rsid
-                if effective_rsid not in color_map:
-                    return run_xml
-                return _inject_color_into_run_xml(run_xml, color_map[effective_rsid])
-
-            # The self-closing alternative comes first so that an empty run
-            # such as <w:r w:rsidR="..."/> is matched on its own instead of
-            # being read as an opening tag that swallows the next run.
-            return re.sub(r'<w:r(?:\s[^>]*)?/>|<w:r(?:\s[^>]*)?>.*?</w:r>',
-                          replace_run, para_xml, flags=re.DOTALL)
-
-        # Same for paragraphs. Word writes an empty paragraph as a self-closing
-        # <w:p w:rsidR="..."/>. Versions 1.4 and 1.5 read that as an opening tag, so the
-        # match ran on to the end of the NEXT paragraph, and that paragraph's
-        # runs inherited the empty paragraph's rsidR. Their colour was then
-        # missing from the saved file even though the preview showed it.
-        xml = re.sub(r'<w:p(?:\s[^>]*)?/>|<w:p(?:\s[^>]*)?>.*?</w:p>',
-                     replace_paragraph, xml, flags=re.DOTALL)
-        logger.info('document.xml modified successfully using effective run/paragraph rsidR values')
-        return xml.encode('utf-8')
+        modified, stats = {}, {}
+        if not color_map:
+            return modified, stats
+        with zipfile.ZipFile(self.current_file, 'r') as zf:
+            for part in self.parts:
+                root = _parse_xml(zf.read(part['name']))
+                runs, text_runs = _colour_story_part(root, color_map)
+                stats[part['name']] = text_runs
+                if runs:
+                    modified[part['name']] = _serialize_xml(root)
+        logger.info('Coloured parts: ' + (', '.join(modified) or 'none'))
+        return modified, stats
 
     def _common_log_header(self, log_type):
         try:
@@ -1176,6 +1658,15 @@ class WordRsidColorizer:
             out.append(f'{rsid:<14}{count:>12}')
         return '\n'.join(out) + '\n'
 
+    def _format_parts_block(self):
+        counts = {}
+        for rec in self.records:
+            counts[rec['part']] = counts.get(rec['part'], 0) + 1
+        out = [f'{"Part":<28}{"Text paragraphs":>16}  Description', '-' * 78]
+        for part in self.parts:
+            out.append(f'{part["name"]:<28}{counts.get(part["name"], 0):>16}  {part["label"]}')
+        return '\n'.join(out) + '\n'
+
     def _write_examination_log(self):
         if not self.current_file or not self.source_hashes:
             return None
@@ -1191,6 +1682,9 @@ class WordRsidColorizer:
                 + '\n'
                 + _section('DOCUMENT METADATA') + '\n'
                 + self._format_metadata_block()
+                + '\n'
+                + _section('STORY PARTS EXAMINED') + '\n'
+                + self._format_parts_block()
                 + '\n'
                 + _section('rsidR VALUES DISCOVERED IN DOCUMENT') + '\n'
                 + self._format_rsid_table()
@@ -1222,11 +1716,18 @@ class WordRsidColorizer:
                     occ = self.rsid_counts.get(rsid, 0)
                     source = 'Auto' if rsid in self.auto_assigned else 'Manual'
                     rows.append(f'{rsid:<14}{occ:>12}  {hex_c.upper():<14}{_hex_to_rgb_triple(hex_c):<18}{source:<8}')
+                rows.append('')
+                rows.append(f'{"Part":<28}{"Text runs coloured":>20}')
+                rows.append('-' * 48)
+                for part in self.parts:
+                    rows.append(f'{part["name"]:<28}{self.last_save_stats.get(part["name"], 0):>20}')
                 colour_block = '\n'.join(rows) + '\n'
                 total_coloured = sum(self.rsid_counts.get(r, 0) for r in self.rsid_colors)
                 auto_on = bool(self.auto_colour_var is not None and self.auto_colour_var.get())
+                text_runs = sum(self.last_save_stats.values())
                 summary = (f'rsidR values coloured: {len(self.rsid_colors)} of {len(self.rsid_counts)} discovered\n'
-                           f'Affected runs:         {total_coloured}\n'
+                           f'Occurrences:           {total_coloured} (w:rsidR attributes holding the coloured values)\n'
+                           f'Text runs coloured:    {text_runs} (runs with visible text changed in the saved file)\n'
                            f'Auto-colour:           {"On" if auto_on else "Off"}'
                            f' ({len(self.auto_assigned)} automatic, '
                            f'{len(self.rsid_colors) - len(self.auto_assigned)} manual)\n'
