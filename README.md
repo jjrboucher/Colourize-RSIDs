@@ -1,6 +1,6 @@
 # MS Word - Colourize text based on rsidR values
 
-**Version 1.7.2**
+**Version 1.8**
 
 ## VALIDATE YOUR FINDINGS
 
@@ -69,6 +69,8 @@ After saving, a window lists the files created: the colourized document, its col
 
 From version 1.6 the save routine edits the XML structure of each part rather than matching text patterns. Each coloured run gets a direct colour that replaces any colour it already had, including a theme colour; its other formatting is kept.
 
+Formatting changed in a later session, such as a word made bold or highlighted, is not colourized: the text keeps the colour of the session in which it was typed. The report lists these edits (see [Edits not colourized](#edits-not-colourized)).
+
 Colourized copies saved with earlier versions may be missing colour:
 
 | Saved with | Colour may be missing from |
@@ -83,7 +85,7 @@ Where such a copy is relied on, save it again from the original source file with
 
 The report can be generated in two ways: answer **Yes** when the application asks after opening a document, or use **Generate Report** at any time. The save dialog suggests a name in the source document's folder, made from the source name and the UTC date and time (for example `Contract_rsid_report_20261212-210606.docx`). The report cannot be saved over the source document. After saving, a window names the report, with **Open Folder** and **Close** buttons.
 
-The report is a Word document. It opens with the source file name and MD5, the time generated, the application version, and the parts examined. Each active rsidR value then has a table with four columns:
+The report is a Word document. It opens with the source file name and MD5, the time generated, the application version, and the parts examined. Next comes the section **Edits Not Colourized by This Application** (see below), then **Text by rsidR Value**, where each active rsidR value has a table with four columns:
 
 - **Location**: the part holding the text and, where relevant, its table cell, text box or caption.
 - **Page #**: for body text, its page; for a text box, the page of the paragraph it is anchored to; for a footnote, endnote or comment, the page of its reference mark in the body. Headers and footers appear on several pages and show a dash.
@@ -91,6 +93,19 @@ The report is a Word document. It opens with the source file name and MD5, the t
 - **Extracted Text Segments**: the text with that effective rsidR value.
 
 Page-number resolution uses Microsoft Word automation through `pywin32`; when Word automation is unavailable, page numbers show `?`. Page numbers come from Word's own paragraph count; spot-check them against the document, particularly after tables.
+
+### Edits not colourized
+
+The application colours text by the session in which it was typed. Word also records sessions that changed formatting or added paragraphs without text, for example a word typed in one session and made bold in another. Colourizing these would mean deciding whether the text belongs to the session that typed it or to the session that formatted it, so the application does not attempt it. Where that level of analysis is required, it requires manual review by a qualified examiner.
+
+Instead, the report opens with a section, **Edits Not Colourized by This Application**, that lists these edits in four tables:
+
+- **Text formatted in a different session**: runs whose `w:rsidRPr` differs from their effective `w:rsidR`, with the text, the session it was typed in and the session it was formatted in.
+- **Paragraph formatting changed in a different session**: paragraphs whose `w:rsidP` differs from their `w:rsidR`, for example a heading style applied later, with the paragraph's style.
+- **Paragraphs without text**: blank lines, and paragraphs holding only a picture, shape, object, or a page, column or section break, with the session that added each.
+- **Sessions that left no visible text**: rsidR values in `word/settings.xml` that are not the effective rsidR of any visible text, with the attributes where each appears. A value found nowhere may belong to text later deleted, or to a session that left nothing in the document.
+
+These attributes record only the last session in which formatting changed, and they do not say what changed (for example bold or a different font). Their absence does not prove that no later formatting took place. Paragraph formatting can change for routine reasons, such as applying a style. Formatting changes recorded by Track Changes are not analysed.
 
 ### Open Report
 
@@ -115,7 +130,7 @@ Version 1.4 could show page numbers from the first document opened in a session 
 
 ## Logging
 
-Opening a document creates an examination log. It records the file hashes, document metadata, the rsidR values found and, from v1.6, a **Story Parts Examined** section listing each part read and how many paragraphs with text it holds.
+Opening a document creates an examination log. It records the file hashes, document metadata, the rsidR values found and, from v1.6, a **Story Parts Examined** section listing each part read and how many paragraphs with text it holds. From v1.8 it also has an **Edits Not Colourized** section that counts the edits listed in the report's section of the same name.
 
 Saving a colourized copy creates a colourization log. It records source/output hashes, original metadata, assigned rsidR values, the associated hex/RGB colours, and whether each colour was assigned **Auto** or **Manual**. It also records whether Auto-colour was on and the method used to produce automatic colours. From v1.6 the summary gives two counts:
 
@@ -131,6 +146,7 @@ Both logs record the application version. Retain these logs with the analytical 
 - **Results differ between versions.** From v1.6, occurrence counts include headers, footers, notes and comments, so they are higher than in earlier versions for the same document. Text-box paragraphs are no longer counted twice or included in body paragraph numbers. Compare counts, paragraph numbers and colours only between outputs produced by the same version.
 - **List numbers and bullets.** Automatic list numbers and bullets are not coloured: Word takes their colour from the paragraph mark, which the application does not change.
 - **Charts, SmartArt and embedded objects.** Text in these is not read or coloured.
+- **Formatting changed in a later session.** Bold, highlight, a font or a style applied in a later session is not colourized; the text keeps the colour of the session in which it was typed. The report lists these edits, and attributing them requires manual review by a qualified examiner.
 - **Similar automatic colours.** See [Auto-colour](#auto-colour).
 - **Occurrence counts.** A non-zero rsidR occurrence count does not guarantee visible coloured text. Some identifiers relate to structure or formatting rather than a text-bearing run.
 
@@ -155,6 +171,12 @@ sudo apt-get install python3-tk
 
 ## Recent changes
 
+### Version 1.8
+
+- The RSID report now opens with a section, Edits Not Colourized by This Application, listing text formatted in a different session, paragraph formatting changed in a different session, paragraphs without text, and sessions that left no visible text.
+- The examination log counts these edits.
+- The rsidR tables in the report now sit under a Text by rsidR Value heading.
+
 ### Version 1.7.2
 
 - After Save As, the files-created window also lists the RSID report generated for the document, or says that none has been generated yet.
@@ -172,16 +194,8 @@ sudo apt-get install python3-tk
 - Generate Report becomes Open Report once a report exists for the open document.
 - The report cannot be saved over the source document.
 
-### Version 1.6
-
-- Headers, footers, footnotes, endnotes and comments are now read, previewed, reported and coloured.
-- Text in text boxes, and text after a text box in the same paragraph, is now coloured in the saved copy.
-- Figure and table captions are recognised and labelled.
-- Saving edits the XML structure of each part instead of matching text patterns, replaces existing and theme colours, and refuses to save over the source file.
-- The preview is grouped by part; the report has a Location column; the logs list the parts examined and count the text runs actually coloured.
-
 See `ChangeLog.md` for the full history.
 
 ## Executable version
 
-If a packaged `.exe` is provided, it can be used instead of running the Python script directly. The `.exe` must be rebuilt from the v1.7.2 script to include these changes; check that its title bar shows v1.7.2.
+If a packaged `.exe` is provided, it can be used instead of running the Python script directly. The `.exe` must be rebuilt from the v1.8 script to include these changes; check that its title bar shows v1.8.

@@ -2,6 +2,20 @@
 
 Newest version first.
 
+## v1.8 (2026-12-12)
+
+* Added a section at the start of the RSID report, Edits Not Colourized by This Application, for edits the application records but does not colourize. It explains that attributing them requires manual review by a qualified examiner, and lists them in four tables:
+  * Text formatted in a different session: runs whose `w:rsidRPr` differs from their effective `w:rsidR`, with the text, the typing session and the formatting session. Adjacent runs with the same pair of sessions are combined.
+  * Paragraph formatting changed in a different session: paragraphs whose `w:rsidP` differs from their `w:rsidR`, with the paragraph's style.
+  * Paragraphs without text: blank lines and paragraphs holding only a picture, shape, object, or a page, column or section break, with the session that added each.
+  * Sessions that left no visible text: rsidR values in `word/settings.xml` that are not the effective rsidR of any visible text, with the `w:rsid*` attributes where each appears, or "Not found in any part examined".
+* The section states the limits: only the last formatting session is recorded, the attributes do not say what changed, their absence does not prove there was no later formatting, and formatting changes recorded by Track Changes are not analysed.
+* Added an Edits Not Colourized section to the examination log, with a count of each kind of edit.
+* The rsidR tables in the report now sit under a Text by rsidR Value heading (level 1), with each value as a level 2 heading.
+* Tested on a document re-saved by Word in which a word was made bold, a word underlined, a word highlighted, a heading style applied and a blank line added; all five edits are listed.
+* Preview, colours, occurrence counts and the saved colourized copy are unchanged from v1.7.2.
+* Updated the application title, logs, user guide and README.md to version 1.8.
+
 ## v1.7.2 (2026-12-12)
 
 * The files-created window shown after Save As now also lists the RSID report generated for the open document. If no report has been generated, it says so and points to Generate Report; if the report has since been moved or deleted, it says it can no longer be found.

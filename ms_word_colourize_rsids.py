@@ -25,7 +25,7 @@ except ImportError:
     win32com = None
 
 APP_NAME = 'Word rsidR Colorizer'
-APP_VERSION = '1.7.2'
+APP_VERSION = '1.8'
 
 # ---------------------------------------------------------------------------
 # Logger
@@ -269,6 +269,69 @@ def _caption_label(para, caption_ids):
     return None
 
 
+def _formatting_changes(runs):
+    """[(text, typed_in, formatted_in)] for runs whose w:rsidRPr (the session
+    in which the run's formatting last changed) differs from the run's
+    effective w:rsidR (the session the application colours by). Adjacent
+    runs with the same pair of sessions are merged."""
+    out, last = [], None
+    for run in runs:
+        text = _run_text(run)
+        formatted = run.get(_w('rsidRPr'))
+        typed = _effective_rsid(run)
+        if not text or not formatted or formatted == typed:
+            last = None
+            continue
+        if last is not None and out[last][1:] == (typed, formatted):
+            out[last] = (out[last][0] + text, typed, formatted)
+        else:
+            out.append((text, typed, formatted))
+            last = len(out) - 1
+    return [entry for entry in out if entry[0].strip()]
+
+
+def _describe_textless_paragraph(para):
+    """What a paragraph without visible text holds."""
+    def own(elem):
+        return _owning_paragraph(elem) is para and not _in_fallback(elem)
+    found = []
+    if any(own(e) for e in para.iter(_w('drawing'), _w('pict'), _w('object'))):
+        found.append('picture, shape or object')
+    breaks = {e.get(_w('type')) for e in para.iter(_w('br')) if own(e)}
+    if 'page' in breaks:
+        found.append('page break')
+    if 'column' in breaks:
+        found.append('column break')
+    if para.find(f'{_w("pPr")}/{_w("sectPr")}') is not None:
+        found.append('section break')
+    return ', '.join(found) or 'nothing (blank line)'
+
+
+RSID_ATTRIBUTE_MEANINGS = (
+    ('rsidR', 'paragraph mark or run inserted'),
+    ('rsidRPr', 'run formatting changed'),
+    ('rsidP', 'paragraph formatting changed'),
+    ('rsidRDefault', 'default for the runs of a paragraph'),
+    ('rsidDel', 'text deleted (tracked changes)'),
+    ('rsidTr', 'table row properties'),
+    ('rsidSect', 'section properties'),
+)
+
+
+def _rsid_attribute_usage(parts):
+    """{rsid: {attribute name: count}} for every w:rsid* attribute in the parts."""
+    prefix = f'{{{W_NS}}}rsid'
+    usage = {}
+    for part in parts:
+        for el in _walk(part['root']):
+            for key, val in el.attrib.items():
+                if key.startswith(prefix):
+                    name = key.split('}', 1)[1]
+                    counts = usage.setdefault(val, {})
+                    counts[name] = counts.get(name, 0) + 1
+    return usage
+
+
 _REF_KINDS = {_w('footnoteReference'): 'footnotes',
               _w('endnoteReference'): 'endnotes',
               _w('commentReference'): 'comments'}
@@ -337,10 +400,11 @@ def _records_in(container, part_name, heading, item, caption_ids,
         if caption:
             chain.append(caption)
 
-        segments = [(_run_text(r), _effective_rsid(r)) for r in _paragraph_runs(el)]
+        runs = _paragraph_runs(el)
+        segments = [(_run_text(r), _effective_rsid(r)) for r in runs]
         segments = [(t, r) for t, r in segments if t]
-        if not ''.join(t for t, _ in segments).strip():
-            continue
+        has_text = bool(''.join(t for t, _ in segments).strip())
+        pstyle = el.find(f'{_w("pPr")}/{_w("pStyle")}')
         context = ', '.join(chain)
         location = item or heading
         if context:
@@ -349,7 +413,12 @@ def _records_in(container, part_name, heading, item, caption_ids,
             'part': part_name, 'heading': heading, 'item': item,
             'context': context, 'location': location, 'page_ref': pref,
             'para': para_no, 'para_rsid': el.get(_w('rsidR')),
-            'segments': segments,
+            'segments': segments, 'has_text': has_text,
+            # Edits the application does not colourize (listed in the report):
+            'fmt_runs': _formatting_changes(runs) if has_text else [],
+            'rsid_p': el.get(_w('rsidP')),
+            'style': pstyle.get(_w('val')) if pstyle is not None else None,
+            'contains': None if has_text else _describe_textless_paragraph(el),
         })
     return records
 
@@ -952,6 +1021,8 @@ class WordRsidColorizer:
                 'show "—". Page numbers need Microsoft Word; "?" means a page could not be determined.')
 
             page_map = self._build_paragraph_page_map()
+            self._add_uncolourized_section(doc, page_map)
+            doc.add_heading('Text by rsidR Value', level=1)
             active_rsids = sorted(r for r, c in self.rsid_counts.items() if c > 0)
 
             for rsid in active_rsids:
@@ -966,7 +1037,7 @@ class WordRsidColorizer:
                                      rec['para'], text))
                 if not rows:
                     continue
-                doc.add_heading(f'RSID Value Reference: {rsid}', level=1)
+                doc.add_heading(f'RSID Value Reference: {rsid}', level=2)
                 table = doc.add_table(rows=1, cols=4)
                 table.style = 'Table Grid'
                 for cell, title in zip(table.rows[0].cells,
@@ -985,6 +1056,90 @@ class WordRsidColorizer:
         except Exception as exc:
             logger.exception('Failed to generate report')
             messagebox.showerror('Report Error', f'Failed to generate report framework:\n{exc}')
+
+    def _uncolourized_edits(self):
+        """Edits the application records but does not colourize: text
+        formatted in a different session, paragraph formatting changed in a
+        different session, paragraphs without text, and sessions that left
+        no visible text."""
+        formatted = [(rec, text, typed, fmt) for rec in self.records
+                     for text, typed, fmt in rec['fmt_runs']]
+        para_formatted = [rec for rec in self.records
+                          if rec['rsid_p'] and rec['para_rsid'] and rec['rsid_p'] != rec['para_rsid']]
+        textless = [rec for rec in self.records if not rec['has_text']]
+        visible = {r for rec in self.records for t, r in rec['segments'] if t.strip()}
+        usage = _rsid_attribute_usage(self.parts)
+        no_text_sessions = [(rsid, usage.get(rsid, {})) for rsid in sorted(self.rsid_counts)
+                            if rsid not in visible]
+        return formatted, para_formatted, textless, no_text_sessions
+
+    def _add_uncolourized_section(self, doc, page_map):
+        """Report section listing edits that are not colourized, for manual
+        review by a qualified examiner."""
+        formatted, para_formatted, textless, no_text_sessions = self._uncolourized_edits()
+
+        def table(headers, rows):
+            t = doc.add_table(rows=1, cols=len(headers))
+            t.style = 'Table Grid'
+            for cell, title in zip(t.rows[0].cells, headers):
+                cell.text = title
+            for row in rows:
+                for cell, value in zip(t.add_row().cells, row):
+                    cell.text = str(value)
+
+        def excerpt(rec, limit=100):
+            text = ''.join(t for t, _ in rec['segments']).strip()
+            return text if len(text) <= limit else text[:limit].rstrip() + '\u2026'
+
+        doc.add_heading('Edits Not Colourized by This Application', level=1)
+        doc.add_paragraph(
+            'The application colours text by the session in which it was typed (its effective rsidR). '
+            'Word also records sessions that changed formatting or added paragraphs without text. These '
+            'edits are listed here but are not colourized: deciding whether text should be attributed to '
+            'the session that typed it or to the session that formatted it requires manual review by a '
+            'qualified examiner.')
+        doc.add_paragraph(
+            'These attributes record only the last session in which formatting changed. They do not say '
+            'what changed (for example bold or a different font), and their absence does not prove that '
+            'no later formatting took place.')
+
+        doc.add_heading('Text formatted in a different session', level=2)
+        if formatted:
+            table(('Location', 'Page #', 'Paragraph #', 'Text', 'Typed in (rsidR)', 'Formatted in (rsidRPr)'),
+                  [(rec['location'], self._page_for(rec['page_ref'], page_map), rec['para'],
+                    text.strip(), typed, fmt) for rec, text, typed, fmt in formatted])
+        else:
+            doc.add_paragraph('None found.')
+
+        doc.add_heading('Paragraph formatting changed in a different session', level=2)
+        if para_formatted:
+            table(('Location', 'Page #', 'Paragraph #', 'Paragraph (style)', 'Paragraph rsidR',
+                   'Formatted in (rsidP)'),
+                  [(rec['location'], self._page_for(rec['page_ref'], page_map), rec['para'],
+                    (excerpt(rec) or '(no text)') + (f' [{rec["style"]}]' if rec['style'] else ''),
+                    rec['para_rsid'], rec['rsid_p']) for rec in para_formatted])
+        else:
+            doc.add_paragraph('None found.')
+
+        doc.add_heading('Paragraphs without text', level=2)
+        if textless:
+            table(('Location', 'Page #', 'Paragraph #', 'Contains', 'Added in (rsidR)'),
+                  [(rec['location'], self._page_for(rec['page_ref'], page_map), rec['para'],
+                    rec['contains'], rec['para_rsid'] or '') for rec in textless])
+        else:
+            doc.add_paragraph('None found.')
+
+        doc.add_heading('Sessions that left no visible text', level=2)
+        doc.add_paragraph(
+            'rsidR values listed in word/settings.xml that are not the effective rsidR of any visible '
+            'text. Their edits may be formatting, paragraphs without text, or text later deleted. '
+            'Attributes: ' + '; '.join(f'{name}: {meaning}' for name, meaning in RSID_ATTRIBUTE_MEANINGS) + '.')
+        if no_text_sessions:
+            table(('rsidR value', 'Where it appears'),
+                  [(rsid, ', '.join(f'{name} \u00d7{count}' for name, count in sorted(attrs.items()))
+                    or 'Not found in any part examined') for rsid, attrs in no_text_sessions])
+        else:
+            doc.add_paragraph('None found.')
 
     def _page_for(self, page_ref, page_map):
         """Page number for a record: its own body paragraph, the paragraph
@@ -1549,6 +1704,8 @@ class WordRsidColorizer:
 
             last_heading = last_item = last_context = None
             for rec in self.records:
+                if not rec['has_text']:
+                    continue
                 if rec['heading'] != last_heading:
                     gap = '\n' if last_heading is not None else ''
                     text.insert(tk.END, f'{gap}── {rec["heading"].upper()} ──\n\n', 'heading')
@@ -1661,10 +1818,27 @@ class WordRsidColorizer:
     def _format_parts_block(self):
         counts = {}
         for rec in self.records:
-            counts[rec['part']] = counts.get(rec['part'], 0) + 1
+            if rec['has_text']:
+                counts[rec['part']] = counts.get(rec['part'], 0) + 1
         out = [f'{"Part":<28}{"Text paragraphs":>16}  Description', '-' * 78]
         for part in self.parts:
             out.append(f'{part["name"]:<28}{counts.get(part["name"], 0):>16}  {part["label"]}')
+        return '\n'.join(out) + '\n'
+
+    def _format_uncolourized_block(self):
+        formatted, para_formatted, textless, no_text_sessions = self._uncolourized_edits()
+        out = [
+            'Edits recorded in the document that the application does not colourize.',
+            'The RSID report lists each one; they require manual review.',
+            '',
+            f'Text formatted in a different session (rsidRPr):        {len(formatted)}',
+            f'Paragraph formatting changed in a different session:   {len(para_formatted)}',
+            f'Paragraphs without text:                               {len(textless)}',
+            f'Sessions that left no visible text:                    {len(no_text_sessions)}',
+        ]
+        for rsid, attrs in no_text_sessions:
+            where = ', '.join(f'{n} x{c}' for n, c in sorted(attrs.items())) or 'not found in any part examined'
+            out.append(f'    {rsid:<12}{where}')
         return '\n'.join(out) + '\n'
 
     def _write_examination_log(self):
@@ -1688,6 +1862,9 @@ class WordRsidColorizer:
                 + '\n'
                 + _section('rsidR VALUES DISCOVERED IN DOCUMENT') + '\n'
                 + self._format_rsid_table()
+                + '\n'
+                + _section('EDITS NOT COLOURIZED') + '\n'
+                + self._format_uncolourized_block()
                 + '\n'
                 + '=' * 80 + '\n'
                 + 'End of examination log.\n'
