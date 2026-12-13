@@ -69,7 +69,7 @@ After saving, a window lists the files created: the colourized document, its col
 
 From version 1.6 the save routine edits the XML structure of each part rather than matching text patterns. Each coloured run gets a direct colour that replaces any colour it already had, including a theme colour; its other formatting is kept.
 
-Formatting changed in a later session, such as a word made bold or highlighted, is not colourized: the text keeps the colour of the session in which it was typed. The report lists these edits (see [Edits not colourized](#edits-not-colourized)).
+Formatting changed in a later session, such as a word made bold or highlighted, is not colourized: the text keeps the colour of the session in which it was typed. The report lists these formatting edits so that a qualified examiner can examine them manually (see [Edits not colourized](#edits-not-colourized)).
 
 Colourized copies saved with earlier versions may be missing colour:
 
@@ -96,9 +96,9 @@ Page-number resolution uses Microsoft Word automation through `pywin32`; when Wo
 
 ### Edits not colourized
 
-The application colours text by the session in which it was typed. Word also records sessions that changed formatting or added paragraphs without text, for example a word typed in one session and made bold in another. Colourizing these would mean deciding whether the text belongs to the session that typed it or to the session that formatted it, so the application does not attempt it. Where that level of analysis is required, it requires manual review by a qualified examiner.
+The application deals with the text: it colours text by the session in which it was typed. Word also records sessions that changed formatting or added paragraphs without text, for example a word typed in one session and made bold in another. The application does not colourize these edits. Formatting applied in a different session is for a qualified examiner to examine manually.
 
-Instead, the report opens with a section, **Edits Not Colourized by This Application**, that lists these edits in four tables:
+To support that examination, the report opens with a section, **Edits Not Colourized by This Application**, that lists these edits in four tables:
 
 - **Text formatted in a different session**: runs whose `w:rsidRPr` differs from their effective `w:rsidR`, with the text, the session it was typed in and the session it was formatted in.
 - **Paragraph formatting changed in a different session**: paragraphs whose `w:rsidP` differs from their `w:rsidR`, for example a heading style applied later, with the paragraph's style.
@@ -146,7 +146,7 @@ Both logs record the application version. Retain these logs with the analytical 
 - **Results differ between versions.** From v1.6, occurrence counts include headers, footers, notes and comments, so they are higher than in earlier versions for the same document. Text-box paragraphs are no longer counted twice or included in body paragraph numbers. Compare counts, paragraph numbers and colours only between outputs produced by the same version.
 - **List numbers and bullets.** Automatic list numbers and bullets are not coloured: Word takes their colour from the paragraph mark, which the application does not change.
 - **Charts, SmartArt and embedded objects.** Text in these is not read or coloured.
-- **Formatting changed in a later session.** Bold, highlight, a font or a style applied in a later session is not colourized; the text keeps the colour of the session in which it was typed. The report lists these edits, and attributing them requires manual review by a qualified examiner.
+- **Formatting changed in a later session.** Bold, highlight, a font or a style applied in a later session is not colourized; the text keeps the colour of the session in which it was typed. The report lists these edits so that a qualified examiner can manually examine the formatting applied in a different session.
 - **Similar automatic colours.** See [Auto-colour](#auto-colour).
 - **Occurrence counts.** A non-zero rsidR occurrence count does not guarantee visible coloured text. Some identifiers relate to structure or formatting rather than a text-bearing run.
 

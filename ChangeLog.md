@@ -4,7 +4,7 @@ Newest version first.
 
 ## v1.8 (2026-12-12)
 
-* Added a section at the start of the RSID report, Edits Not Colourized by This Application, for edits the application records but does not colourize. It explains that attributing them requires manual review by a qualified examiner, and lists them in four tables:
+* Added a section at the start of the RSID report, Edits Not Colourized by This Application, for edits the application records but does not colourize. It explains that the application deals with the text and that formatting applied in a different session is for a qualified examiner to examine manually, and lists the edits in four tables:
   * Text formatted in a different session: runs whose `w:rsidRPr` differs from their effective `w:rsidR`, with the text, the typing session and the formatting session. Adjacent runs with the same pair of sessions are combined.
   * Paragraph formatting changed in a different session: paragraphs whose `w:rsidP` differs from their `w:rsidR`, with the paragraph's style.
   * Paragraphs without text: blank lines and paragraphs holding only a picture, shape, object, or a page, column or section break, with the session that added each.

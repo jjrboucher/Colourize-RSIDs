@@ -1093,11 +1093,10 @@ class WordRsidColorizer:
 
         doc.add_heading('Edits Not Colourized by This Application', level=1)
         doc.add_paragraph(
-            'The application colours text by the session in which it was typed (its effective rsidR). '
-            'Word also records sessions that changed formatting or added paragraphs without text. These '
-            'edits are listed here but are not colourized: deciding whether text should be attributed to '
-            'the session that typed it or to the session that formatted it requires manual review by a '
-            'qualified examiner.')
+            'The application deals with the text: it colours text by the session in which it was typed '
+            '(its effective rsidR). Word also records sessions that changed formatting or added paragraphs '
+            'without text. The application does not colourize these edits. They are listed here so that a '
+            'qualified examiner can manually examine the formatting applied in a different session.')
         doc.add_paragraph(
             'These attributes record only the last session in which formatting changed. They do not say '
             'what changed (for example bold or a different font), and their absence does not prove that '
@@ -1829,7 +1828,8 @@ class WordRsidColorizer:
         formatted, para_formatted, textless, no_text_sessions = self._uncolourized_edits()
         out = [
             'Edits recorded in the document that the application does not colourize.',
-            'The RSID report lists each one; they require manual review.',
+            'The RSID report lists each one so that a qualified examiner can manually',
+            'examine the formatting applied in a different session.',
             '',
             f'Text formatted in a different session (rsidRPr):        {len(formatted)}',
             f'Paragraph formatting changed in a different session:   {len(para_formatted)}',
